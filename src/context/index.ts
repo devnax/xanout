@@ -9,6 +9,25 @@ const JSON_TYPE = "application/json; charset=utf-8";
 const NO_BODY = new Set([204, 205, 304]);
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 
+/** Any async iterable (Node `Readable`, async generators, ...) as a web stream. No Node imports. */
+function toStream(source: AsyncIterable<Uint8Array | string>): ReadableStream {
+  const it = source[Symbol.asyncIterator]();
+  const encoder = new TextEncoder();
+  return new ReadableStream({
+    async pull(controller) {
+      const { value, done } = await it.next();
+      if (done) controller.close();
+      else
+        controller.enqueue(
+          typeof value === "string" ? encoder.encode(value) : value,
+        );
+    },
+    async cancel(reason) {
+      await it.return?.(reason);
+    },
+  });
+}
+
 /** Everything about the request being handled. Get it anywhere with `route.context()`. */
 export default class Context {
   readonly request: Request;
@@ -36,19 +55,113 @@ export default class Context {
     this.headers = this.#headers;
   }
 
-  /** JSON response. `init` is a status code or a ResponseInit. Default status 200. */
-  json(data: unknown, init?: ReplyInit): Response {
-    return this.#reply(JSON.stringify(data) ?? "null", JSON_TYPE, init);
+  /**
+   * Read the request body. It can be read only once: a second call throws a TypeError.
+   * Parsed by `Content-Type`:
+   * - JSON (`application/json`, `*+json`): the parsed value (throws SyntaxError on invalid JSON)
+   * - `application/x-www-form-urlencoded`: a plain object (repeated keys become arrays)
+   * - `multipart/form-data`: `FormData`
+   * - text (`text/*`, xml, javascript, no Content-Type): a string
+   * - anything else: an `ArrayBuffer`
+   * No body: `undefined`.
+   */
+  body<T = any>(): Promise<T>;
+  async body(): Promise<any> {
+    const req = this.request;
+    if (req.body === null) return undefined;
+    const type = (req.headers.get("content-type") ?? "")
+      .split(";", 1)[0]
+      .trim()
+      .toLowerCase();
+    if (type === "application/json" || type.endsWith("+json")) {
+      const text = await req.text();
+      return text === "" ? undefined : JSON.parse(text);
+    }
+    if (type === "application/x-www-form-urlencoded") {
+      const out: Record<string, string | string[]> = {};
+      new URLSearchParams(await req.text()).forEach((v, k) => {
+        const prev = out[k];
+        out[k] =
+          prev === undefined
+            ? v
+            : Array.isArray(prev)
+              ? [...prev, v]
+              : [prev, v];
+      });
+      return out;
+    }
+    if (type === "multipart/form-data") return req.formData();
+    if (
+      type === "" ||
+      type.startsWith("text/") ||
+      type.endsWith("xml") ||
+      type.endsWith("javascript")
+    )
+      return req.text();
+    return req.arrayBuffer();
   }
 
-  /** Plain text response. */
-  text(body: string, init?: ReplyInit): Response {
-    return this.#reply(body, "text/plain; charset=utf-8", init);
-  }
-
-  /** HTML response. */
-  html(body: string, init?: ReplyInit): Response {
-    return this.#reply(body, "text/html; charset=utf-8", init);
+  /**
+   * Send anything. The body decides the response; `init` is a status code or a ResponseInit.
+   *
+   * - `Response`: returned as is (with `init` applied when given)
+   * - `null` / `undefined`: empty body, status 204 unless you give one
+   * - `Error`: like `error(message)`, status 500 unless you give one
+   * - string: HTML if it starts with `<`, otherwise plain text
+   * - number, boolean, array, object (anything `JSON.stringify` takes): JSON
+   * - `ReadableStream`, async iterable (Node `Readable`, async generator), `Blob`, `ArrayBuffer`, typed array / `Buffer`: sent as is
+   *   (`application/octet-stream`, or the Blob's own type)
+   * - `FormData`, `URLSearchParams`: sent as is (the Content-Type is set for you)
+   *
+   * A `Content-Type` in `init.headers` always wins. Functions and symbols throw a TypeError.
+   */
+  send(body?: unknown, init?: ReplyInit): Response {
+    if (body instanceof Response) {
+      if (init === undefined) return body;
+      const o = this.#init(init, body.status);
+      const headers = new Headers(body.headers);
+      new Headers(o.headers).forEach((v, k) => headers.set(k, v));
+      o.headers = headers;
+      if (!o.statusText && o.status === body.status)
+        o.statusText = body.statusText;
+      return new Response(NO_BODY.has(o.status!) ? null : body.body, o);
+    }
+    if (body === undefined || body === null)
+      return this.#reply(null, "", init, 204);
+    if (body instanceof Error) return this.error(body.message, init);
+    switch (typeof body) {
+      case "string":
+        return this.#reply(
+          body,
+          body.trimStart().startsWith("<")
+            ? "text/html; charset=utf-8"
+            : "text/plain; charset=utf-8",
+          init,
+        );
+      case "bigint":
+        return this.#reply(body.toString(), "text/plain; charset=utf-8", init);
+      case "function":
+      case "symbol":
+        throw new TypeError(`send(): cannot send a ${typeof body}`);
+      case "number":
+      case "boolean":
+        return this.#reply(JSON.stringify(body), JSON_TYPE, init);
+    }
+    if (body instanceof Blob)
+      return this.#reply(body, body.type || "application/octet-stream", init);
+    if (body instanceof FormData || body instanceof URLSearchParams)
+      return this.#reply(body, "", init);
+    if (body instanceof ReadableStream)
+      return this.#reply(body, "application/octet-stream", init);
+    if (Symbol.asyncIterator in (body as object))
+      return this.#reply(
+        toStream(body as AsyncIterable<Uint8Array | string>),
+        "application/octet-stream",
+        init,
+      );
+    if (body instanceof ArrayBuffer || ArrayBuffer.isView(body))
+      return this.#reply(body as BodyInit, "application/octet-stream", init);
+    return this.#reply(JSON.stringify(body) ?? "null", JSON_TYPE, init);
   }
 
   /** Redirect to a path or URL. Status 301, 302 (default), 303, 307 or 308. */
@@ -63,7 +176,7 @@ export default class Context {
 
   /** JSON `{ success: true, data }` (`data` is left out when undefined). Default status 200. */
   success(data?: unknown, init?: ReplyInit): Response {
-    return this.json({ success: true, data }, init);
+    return this.send({ success: true, data }, init);
   }
 
   /** JSON `{ success: false, error: message }`. Default status 500. */
@@ -81,18 +194,24 @@ export default class Context {
     return mergeIntoResponse(res, this.#headers._out(), this.#jar._out());
   }
 
+  #init(init: ReplyInit | undefined, defaultStatus: number): ResponseInit {
+    const o: ResponseInit =
+      typeof init === "number" ? { status: init } : { ...init };
+    o.status ??= defaultStatus;
+    return o;
+  }
+
   #reply(
-    body: string,
+    body: BodyInit | null,
     type: string,
     init?: ReplyInit,
     defaultStatus = 200,
   ): Response {
-    const o: ResponseInit =
-      typeof init === "number" ? { status: init } : { ...init };
-    o.status ??= defaultStatus;
+    const o = this.#init(init, defaultStatus);
     const headers = new Headers(o.headers);
-    if (!headers.has("content-type")) headers.set("content-type", type);
+    if (type && body !== null && !headers.has("content-type"))
+      headers.set("content-type", type);
     o.headers = headers;
-    return new Response(NO_BODY.has(o.status) ? null : body, o);
+    return new Response(NO_BODY.has(o.status!) ? null : body, o);
   }
 }
