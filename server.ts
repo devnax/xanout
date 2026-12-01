@@ -3,7 +3,7 @@ import { Router } from "./src/index";
 import { toRequest } from "./src/http";
 const app = express();
 
-const router = Router("/path");
+const router = new Router("/path");
 
 router.get("/", () => {
   console.log("called");
