@@ -2,7 +2,8 @@ import express from "express";
 import { Router } from "./src/index";
 import { toRequest } from "./src/http";
 const app = express();
-const router = Router();
+
+const router = Router("/path");
 
 router.get("/", () => {
   console.log("called");

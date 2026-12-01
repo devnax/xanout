@@ -15,7 +15,16 @@ import {
   type Layer,
 } from "./types.js";
 
-export function Router() {
+/**
+ * Create a router. With `basePath`, the router only handles paths under it and sees them with
+ * the prefix removed: `Router("/api")` + `get("/users")` answers `/api/users`. Requests outside
+ * the prefix are not handled (`fetch` resolves to `undefined`, and nothing, including
+ * middleware, runs). When the router is mounted with `use(path, router)`, the base path comes
+ * after the mount path.
+ */
+export function Router(basePath?: string) {
+  const base = basePath?.replace(/^\/+|\/+$/g, "");
+  const basePattern = base ? parse("/" + base, true) : null;
   const layers: Layer[] = [];
   // Order of calls: static first, then use, then everything else.
   // layers: [static | middleware | use-mounted routers | routes]
@@ -122,7 +131,34 @@ export function Router() {
 
   router.context = currentContext;
 
-  const dispatch = createDispatch(layers);
+  const inner = createDispatch(layers);
+  const dispatch: Dispatch = basePattern
+    ? (ctx, path, mountBase, baseParams, tail) => {
+        const m = basePattern.pattern.exec(path);
+        if (!m) return tail();
+        const params = { ...baseParams };
+        try {
+          basePattern.keys.forEach((k, i) => {
+            if (m[i + 1] !== undefined)
+              params[k] = decodeURIComponent(m[i + 1]);
+          });
+        } catch (error) {
+          if (error instanceof URIError)
+            return Promise.resolve(
+              new Response("Bad Request", { status: 400 }),
+            );
+          throw error;
+        }
+        const rest = path.slice(m[0].length);
+        return inner(
+          ctx,
+          rest.startsWith("/") ? rest : "/" + rest,
+          mountBase + m[0],
+          params,
+          tail,
+        );
+      }
+    : inner;
   (router as any)[DISPATCH] = dispatch;
 
   router.fetch = async (request) => {
