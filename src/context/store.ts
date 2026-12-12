@@ -16,6 +16,11 @@ export function runInContext<R>(ctx: Context, fn: () => R): R {
   return contextStorage.run(ctx, fn);
 }
 
+/** The context of the request currently being handled, or `undefined` outside a request. */
+export function getContext(): Context | undefined {
+  return contextStorage.getStore();
+}
+
 /** The context of the request currently being handled. Throws outside a request. */
 export function currentContext(): Context {
   const c = contextStorage.getStore();

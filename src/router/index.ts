@@ -1,13 +1,14 @@
 import { parse } from "regexparam";
 import Context from "../context/index.js";
-import { currentContext, runInContext } from "../context/store.js";
+import { currentContext, getContext, runInContext } from "../context/store.js";
 import { createStatic } from "./static/index.js";
 import { isWebRequest } from "./utils.js";
 import { createDispatch } from "./dispatch.js";
 import {
   ANY,
   DISPATCH,
-  Handler,
+  type Handler,
+  type Next,
   type RouterInstance,
   StaticConfig,
   StaticHandler,
@@ -187,6 +188,49 @@ export class Router implements RouterInstance {
 
   /** Context of the request currently being handled (safe under concurrency). */
   context = currentContext;
+
+  /**
+   * Dispatch an existing `Context` through this router without creating or finalizing it.
+   * Uses the active request context when `ctx` is omitted.
+   */
+  dispatch(next?: Next): Promise<Response | undefined>;
+  dispatch(ctx: Context, next?: Next): Promise<Response | undefined>;
+  dispatch(
+    ctxOrNext?: Context | Next,
+    maybeNext?: Next,
+  ): Promise<Response | undefined> {
+    if (
+      ctxOrNext !== undefined &&
+      typeof ctxOrNext !== "function" &&
+      !(
+        ctxOrNext instanceof Context ||
+        (typeof ctxOrNext === "object" &&
+          ctxOrNext !== null &&
+          isWebRequest((ctxOrNext as Context).request) &&
+          typeof (ctxOrNext as Context).pathname === "string" &&
+          (ctxOrNext as Context).params instanceof Map)
+      )
+    ) {
+      throw new TypeError("xanout: dispatch() expected a Context or next function.");
+    }
+
+    const hasCtx = typeof ctxOrNext === "object" && ctxOrNext !== null;
+    const ctx = hasCtx ? (ctxOrNext as Context) : currentContext();
+    const tail =
+      (hasCtx ? maybeNext : (ctxOrNext as Next | undefined)) ??
+      (async () => undefined);
+
+    const run = () =>
+      this[DISPATCH](
+        ctx,
+        ctx.pathname,
+        ctx.basePath,
+        Object.fromEntries(ctx.params),
+        tail,
+      );
+
+    return getContext() === ctx ? run() : runInContext(ctx, run);
+  }
 
   /**
    * Handle a request. Resolves to a web Response, or to undefined when nothing handled it.

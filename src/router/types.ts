@@ -97,6 +97,12 @@ export interface RouterInstance {
   /** Context of the request currently being handled (safe under concurrency). */
   context(): Context;
   /**
+   * Dispatch an existing `Context` through this router without creating or finalizing it.
+   * Uses the active request context when `ctx` is omitted.
+   */
+  dispatch(next?: Next): Promise<Response | undefined>;
+  dispatch(ctx: Context, next?: Next): Promise<Response | undefined>;
+  /**
    * Handle a request. Resolves to a web Response, or to undefined when nothing handled it.
    * Accepts a web Request or any Node-style / framework request that `toRequest` understands
    * (Express, Fastify, Koa, Hono, ...).
