@@ -102,11 +102,11 @@ function originFor(
       ? firstForwarded(headers.get("x-forwarded-host"))
       : undefined) ??
     firstString(
-      read(outer, "host"),
-      read(source, "host"),
       read(read(source, "headers"), ":authority"),
       headers.get("host"),
-    );
+    ) ??
+    firstString(read(outer, "hostname"), read(source, "hostname")) ??
+    firstString(read(outer, "host"), read(source, "host"));
   const host = validHost(hostCandidate) ?? "localhost";
   return `${protocol}://${host}`;
 }
